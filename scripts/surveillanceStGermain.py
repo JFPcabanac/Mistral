@@ -263,7 +263,7 @@ PAGE = """<!doctype html>
   <button onclick="refreshAll(true)">Rafraîchir tout</button>
   <span id="status">Chargement...</span>&nbsp;&nbsp;
   <button class="danger" onclick="rebootMachine()">Redémarrage manuel</button>
-  <span style="font-size:15px;color:#8a8;">prochain redémarrage CPU __DATE__, à __HEURE__</span>
+  <span style="font-size:15px;color:#8a8;">prochain redémarrage CPU __DATE__, à __HEURE__ (<span id="reboot-countdown">__REBOOT_SECONDS__</span> secondes)</span>
   <div id="health" style="font-size:14px;color:#888;margin-top:6px;">Santé du Pi : ...</div>
 </div>
 <div class="grid" id="grid"></div>
@@ -274,6 +274,16 @@ const PERIOD_S = 60;
 const SCAN_S = 10;
 const grid = document.getElementById('grid');
 const statusEl = document.getElementById('status');
+const rebootCountdownEl = document.getElementById('reboot-countdown');
+const rebootDeadline = Date.now() + parseInt(rebootCountdownEl.textContent, 10) * 1000;
+
+function updateRebootCountdown() {
+  const seconds = Math.max(0, Math.ceil((rebootDeadline - Date.now()) / 1000));
+  rebootCountdownEl.textContent = seconds;
+}
+
+updateRebootCountdown();
+setInterval(updateRebootCountdown, 1000);
 
 function buildGrid() {
   grid.innerHTML = '';
@@ -447,7 +457,9 @@ class Handler(BaseHTTPRequestHandler):
             for en, fr in mois.items():
                 date_str = date_str.replace(en, fr)
             heure_str = next_reboot.strftime("%H:%M")
+            seconds_str = str(max(0, int((next_reboot - datetime.now()).total_seconds())))
             page = page.replace("__DATE__", date_str).replace("__HEURE__", heure_str)
+            page = page.replace("__REBOOT_SECONDS__", seconds_str)
             self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
         elif url.path == "/cams":
             # Liste courante du parc, pour la scrutation côté page
