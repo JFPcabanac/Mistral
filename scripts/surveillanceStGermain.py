@@ -166,20 +166,32 @@ def get_next_reboot():
     return next_reboot
 
 
-def reboot_scheduler():
-    """Thread en arrière-plan qui déclenche le reboot au prochain 3h30."""
-    while True:
-        next_reboot = get_next_reboot()
-        now = datetime.now()
-        wait_seconds = (next_reboot - now).total_seconds()
-        if wait_seconds > 0:
-            time.sleep(wait_seconds)
-        subprocess.Popen(
-            ["sudo", "systemctl", "reboot"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
+def ntp_is_synchronized():
+    try:
+        out = subprocess.check_output(
+            ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+            text=True,
+            timeout=3
         )
-        break  # Le processus sera tué par le reboot
+        return out.strip() == "yes"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def reboot_scheduler():
+    while True:
+        now = datetime.now()
+        if (now.hour == REBOOT_HOUR and now.minute == REBOOT_MINUTE
+                and ntp_is_synchronized()):
+            print("[%s] Redémarrage automatique" %
+                  now.strftime("%Y-%m-%d %H:%M:%S"), flush=True)
+            subprocess.Popen(
+                ["sudo", "systemctl", "reboot"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+            return
+        time.sleep(30)
 
 
 def capture(cam_index: int, force: bool = False) -> bytes:
