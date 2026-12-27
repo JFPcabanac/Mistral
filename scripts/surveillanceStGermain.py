@@ -37,6 +37,7 @@ WIDTH, HEIGHT = 640, 480
 REBOOT_HOUR = 3
 REBOOT_MINUTE = 30
 AUDIO_RATE = 8000
+AUDIO_CHUNK_S = 1
 AUDIO_TONE_HZ = 1000
 AUDIO_MIN_RMS = 100
 AUDIO_TONE_RATIO = 0.20
@@ -48,6 +49,7 @@ _cache = {}              # index_cam -> (timestamp, jpeg_bytes)
 _cams_lock = threading.Lock()
 CAMERAS = []             # parc connu, mis à jour par le watcher
 _presence = {}
+_tone_durations = {}
 _presence_lock = threading.Lock()
 _audio_threads = {}
 _audio_threads_lock = threading.Lock()
@@ -174,14 +176,26 @@ def mark_presence(cam_index):
         _presence[cam_index] = datetime.now().strftime("%H:%M:%S")
 
 
+def set_tone_duration(cam_index, duration):
+    with _presence_lock:
+        _tone_durations[cam_index] = duration
+
+
 def presence_by_camera():
     cameras = get_cameras()
     with _presence_lock:
-        return {str(cam): _presence.get(cam) for cam in cameras}
+        return {
+            str(cam): {
+                "time": _presence.get(cam),
+                "duration": _tone_durations.get(cam, 0)
+            }
+            for cam in cameras
+        }
 
 
 def audio_monitor(cam_index, stop_event):
     last_signal = 0.0
+    tone_duration = 0
     missing_reported = False
     try:
         while not stop_event.is_set():
@@ -198,7 +212,7 @@ def audio_monitor(cam_index, stop_event):
                 result = subprocess.run(
                     ["arecord", "-q", "-D", "plughw:%d" % card,
                      "-t", "raw", "-f", "S16_LE", "-r", str(AUDIO_RATE),
-                     "-c", "1", "-d", "1"],
+                     "-c", "1", "-d", str(AUDIO_CHUNK_S)],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     timeout=4,
@@ -208,15 +222,24 @@ def audio_monitor(cam_index, stop_event):
                     errors = result.stderr.decode("utf-8", errors="replace").strip()
                     print("Micro caméra %d : %s" %
                           (cam_index, errors or "arecord a échoué"), flush=True)
+                    tone_duration = 0
                     stop_event.wait(5)
                     continue
                 if tone_detected(result.stdout):
+                    if tone_duration == 0:
+                        mark_presence(cam_index)
+                        last_signal = time.monotonic()
+                    tone_duration += AUDIO_CHUNK_S
+                    set_tone_duration(cam_index, tone_duration)
                     now = time.monotonic()
                     if now - last_signal >= PRESENCE_COOLDOWN_S:
                         mark_presence(cam_index)
                         last_signal = now
+                else:
+                    tone_duration = 0
             except (OSError, subprocess.SubprocessError) as error:
                 print("Micro caméra %d : %s" % (cam_index, error), flush=True)
+                tone_duration = 0
                 stop_event.wait(5)
                 continue
             stop_event.wait(0.2)
@@ -450,7 +473,7 @@ function buildGrid() {
         <h2>Caméra /dev/video${i}</h2>
         <img id="img${i}" alt="Caméra ${i}">
         <div class="ts" id="ts${i}"></div>
-        <div class="presence" id="presence${i}">dernière présence détectée: 00:00:00</div>
+        <div class="presence" id="presence${i}">dernière présence détectée: 00:00:00, durée 0 s</div>
         <button onclick="refreshOne(${i}, true)" style="margin-top:6px">Capture</button>
       </div>`);
   });
@@ -464,7 +487,11 @@ function pollPresence() {
       CAMS.forEach(i => {
         const el = document.getElementById('presence' + i);
         if (el) {
-          el.textContent = 'dernière présence détectée: ' + (presence[i] || '00:00:00');
+          const details = presence[i] || {};
+          const time = details.time || '00:00:00';
+          const duration = details.duration || 0;
+          el.textContent = 'dernière présence détectée: ' + time +
+            ', durée ' + duration + ' s';
         }
       });
     })
