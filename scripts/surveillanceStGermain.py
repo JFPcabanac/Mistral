@@ -263,7 +263,7 @@ PAGE = """<!doctype html>
   <button onclick="refreshAll(true)">Rafraîchir tout</button>
   <span id="status">Chargement...</span>&nbsp;&nbsp;
   <button class="danger" onclick="rebootMachine()">Redémarrage manuel</button>
-  <span style="font-size:15px;color:#8a8;">prochain redémarrage CPU __DATE__, à __HEURE__ (<span id="reboot-countdown">__REBOOT_SECONDS__</span> secondes)</span>
+  <span style="font-size:15px;color:#8a8;">prochain redémarrage CPU __DATE__, à __HEURE__, dans <span id="reboot-countdown" data-seconds="__REBOOT_SECONDS__">__REBOOT_COUNTDOWN__</span></span>
   <div id="health" style="font-size:14px;color:#888;margin-top:6px;">Santé du Pi : ...</div>
 </div>
 <div class="grid" id="grid"></div>
@@ -275,11 +275,18 @@ const SCAN_S = 10;
 const grid = document.getElementById('grid');
 const statusEl = document.getElementById('status');
 const rebootCountdownEl = document.getElementById('reboot-countdown');
-const rebootDeadline = Date.now() + parseInt(rebootCountdownEl.textContent, 10) * 1000;
+const rebootDeadline = Date.now() + parseInt(rebootCountdownEl.dataset.seconds, 10) * 1000;
+
+function formatRebootCountdown(totalSeconds) {
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(hours).padStart(2, '0')}h ${String(minutes).padStart(2, '0')}mn ${String(seconds).padStart(2, '0')}s`;
+}
 
 function updateRebootCountdown() {
   const seconds = Math.max(0, Math.ceil((rebootDeadline - Date.now()) / 1000));
-  rebootCountdownEl.textContent = seconds;
+  rebootCountdownEl.textContent = formatRebootCountdown(seconds);
 }
 
 updateRebootCountdown();
@@ -457,9 +464,14 @@ class Handler(BaseHTTPRequestHandler):
             for en, fr in mois.items():
                 date_str = date_str.replace(en, fr)
             heure_str = next_reboot.strftime("%H:%M")
-            seconds_str = str(max(0, int((next_reboot - datetime.now()).total_seconds())))
+            seconds = max(0, int((next_reboot - datetime.now()).total_seconds()))
+            seconds_str = str(seconds)
+            countdown_str = "%02dh %02dmn %02ds" % (
+                seconds // 3600, (seconds % 3600) // 60, seconds % 60
+            )
             page = page.replace("__DATE__", date_str).replace("__HEURE__", heure_str)
             page = page.replace("__REBOOT_SECONDS__", seconds_str)
+            page = page.replace("__REBOOT_COUNTDOWN__", countdown_str)
             self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
         elif url.path == "/cams":
             # Liste courante du parc, pour la scrutation côté page
