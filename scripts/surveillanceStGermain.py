@@ -53,6 +53,7 @@ _detection_counts = {}
 _presence_lock = threading.Lock()
 _audio_threads = {}
 _audio_threads_lock = threading.Lock()
+_boot_time = None
 
 
 def is_capture_device(index: int) -> bool:
@@ -334,6 +335,39 @@ def get_next_reboot():
     return next_reboot
 
 
+def get_boot_time():
+    global _boot_time
+    if _boot_time is not None:
+        return _boot_time
+    try:
+        with open("/proc/stat") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    _boot_time = datetime.fromtimestamp(int(line.split()[1]))
+                    break
+    except (OSError, ValueError, IndexError, OverflowError):
+        pass
+    return _boot_time
+
+
+def format_french_datetime(value, include_time=False):
+    if value is None:
+        return "date indisponible"
+    date_str = value.strftime("%A %d %B %Y")
+    if include_time:
+        date_str += value.strftime(", %H:%M:%S")
+    jours = {'Monday': 'lundi', 'Tuesday': 'mardi', 'Wednesday': 'mercredi',
+             'Thursday': 'jeudi', 'Friday': 'vendredi', 'Saturday': 'samedi', 'Sunday': 'dimanche'}
+    mois = {'January': 'janvier', 'February': 'février', 'March': 'mars', 'April': 'avril',
+            'May': 'mai', 'June': 'juin', 'July': 'juillet', 'August': 'août',
+            'September': 'septembre', 'October': 'octobre', 'November': 'novembre', 'December': 'décembre'}
+    for en, fr in jours.items():
+        date_str = date_str.replace(en, fr)
+    for en, fr in mois.items():
+        date_str = date_str.replace(en, fr)
+    return date_str
+
+
 def ntp_is_synchronized():
     try:
         out = subprocess.check_output(
@@ -418,7 +452,7 @@ PAGE = """<!doctype html>
   .cam h2 { font-size:15px; margin:0 0 6px; color:#9cf; }
   .cam img { width:100%; border-radius:4px; display:block; background:#000; min-height:240px; }
   .cam .ts { font-size:15px; color:#777; margin-top:4px; }
-  .cam .presence { font-size:15px; color:#9cf; margin-top:4px; }
+  .cam .presence { font-size:15px; color:#9cf; margin-top:4px; white-space:pre-line; }
   button { background:#2b6cb0; color:#fff; border:0; border-radius:6px;
            padding:6px 14px; cursor:pointer; margin-right:8px; }
   button:hover { background:#2c5282; }
@@ -445,6 +479,7 @@ const grid = document.getElementById('grid');
 const statusEl = document.getElementById('status');
 const rebootCountdownEl = document.getElementById('reboot-countdown');
 const rebootDeadline = Date.now() + parseInt(rebootCountdownEl.dataset.seconds, 10) * 1000;
+const BOOT_DATE = '__BOOT_DATE__';
 
 function formatRebootCountdown(totalSeconds) {
   const hours = Math.floor(totalSeconds / 3600);
@@ -469,7 +504,8 @@ function buildGrid() {
         <h2>Caméra /dev/video${i}</h2>
         <img id="img${i}" alt="Caméra ${i}">
         <div class="ts" id="ts${i}"></div>
-        <div class="presence" id="presence${i}">0 détections depuis le démarrage; dernière détection à 00:00:00, durée 0 s</div>
+        <div class="presence" id="presence${i}">0 détections depuis ${BOOT_DATE};
+dernière détection à 00:00:00, durée 0 s</div>
         <button onclick="refreshOne(${i}, true)" style="margin-top:6px">Capture</button>
       </div>`);
   });
@@ -487,8 +523,8 @@ function pollPresence() {
           const count = details.count || 0;
           const time = details.time || '00:00:00';
           const duration = details.duration || 0;
-          el.textContent = count + ' détections depuis le démarrage; dernière détection à ' +
-            time + ', durée ' + duration + ' s';
+          el.textContent = count + ' détection(s) depuis ' + BOOT_DATE + ';\\n' +
+            'dernière détection à ' + time + ', durée ' + duration + ' s';
         }
       });
     })
@@ -645,16 +681,8 @@ class Handler(BaseHTTPRequestHandler):
             page = PAGE  # la liste des caméras est désormais dynamique (/cams)
             # Remplace DATE et HEURE par la date/heure du prochain reboot
             next_reboot = get_next_reboot()
-            date_str = next_reboot.strftime("%A %d %B %Y")
-            jours = {'Monday': 'lundi', 'Tuesday': 'mardi', 'Wednesday': 'mercredi',
-                     'Thursday': 'jeudi', 'Friday': 'vendredi', 'Saturday': 'samedi', 'Sunday': 'dimanche'}
-            mois = {'January': 'janvier', 'February': 'février', 'March': 'mars', 'April': 'avril',
-                    'May': 'mai', 'June': 'juin', 'July': 'juillet', 'August': 'août',
-                    'September': 'septembre', 'October': 'octobre', 'November': 'novembre', 'December': 'décembre'}
-            for en, fr in jours.items():
-                date_str = date_str.replace(en, fr)
-            for en, fr in mois.items():
-                date_str = date_str.replace(en, fr)
+            date_str = format_french_datetime(next_reboot)
+            boot_date_str = format_french_datetime(get_boot_time(), include_time=True)
             heure_str = next_reboot.strftime("%H:%M")
             seconds = max(0, int((next_reboot - datetime.now()).total_seconds()))
             seconds_str = str(seconds)
@@ -662,6 +690,7 @@ class Handler(BaseHTTPRequestHandler):
                 seconds // 3600, (seconds % 3600) // 60, seconds % 60
             )
             page = page.replace("__DATE__", date_str).replace("__HEURE__", heure_str)
+            page = page.replace("__BOOT_DATE__", boot_date_str)
             page = page.replace("__REBOOT_SECONDS__", seconds_str)
             page = page.replace("__REBOOT_COUNTDOWN__", countdown_str)
             self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
