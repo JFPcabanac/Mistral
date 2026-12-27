@@ -14,11 +14,15 @@ Serveur de surveillance : caméras USB détectées automatiquement, localhost.
 """
 
 import glob
+import json
+import math
 import os
 import re
+import sys
 import time
 import threading
 import subprocess
+from array import array
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -32,12 +36,21 @@ SCAN_S = 10              # période de scrutation du parc de caméras
 WIDTH, HEIGHT = 640, 480
 REBOOT_HOUR = 3
 REBOOT_MINUTE = 30
+AUDIO_RATE = 8000
+AUDIO_TONE_HZ = 1000
+AUDIO_MIN_RMS = 100
+AUDIO_TONE_RATIO = 0.20
+PRESENCE_COOLDOWN_S = 5
 
 _lock = threading.Lock()
 _cache = {}              # index_cam -> (timestamp, jpeg_bytes)
 
 _cams_lock = threading.Lock()
 CAMERAS = []             # parc connu, mis à jour par le watcher
+_presence = {}
+_presence_lock = threading.Lock()
+_audio_threads = {}
+_audio_threads_lock = threading.Lock()
 
 
 def is_capture_device(index: int) -> bool:
@@ -103,6 +116,142 @@ def set_cameras(new_list):
         print("[%s] Parc de caméras : %s (ajouts: %s, retraits: %s)"
               % (datetime.now().strftime("%H:%M:%S"), new_list, added, removed))
     return added, removed
+
+
+def usb_device_path(path):
+    match = re.match(
+        r"^(.*)/[^/]+:\d+(?:\.\d+)*(?:/|$)",
+        os.path.realpath(path)
+    )
+    return match.group(1) if match else None
+
+
+def audio_card_for_camera(cam_index):
+    video_path = "/sys/class/video4linux/video%d/device" % cam_index
+    usb_path = usb_device_path(video_path)
+    if usb_path is None:
+        return None
+    for card_path in glob.glob("/sys/class/sound/card*"):
+        card_name = os.path.basename(card_path)
+        if not card_name[4:].isdigit():
+            continue
+        if not glob.glob(os.path.join(card_path, "pcmC*D*c")):
+            continue
+        card_usb_path = usb_device_path(os.path.join(card_path, "device"))
+        if card_usb_path == usb_path:
+            return int(card_name[4:])
+    return None
+
+
+def tone_detected(data, rate=AUDIO_RATE):
+    if len(data) < rate // 2:
+        return False
+    samples = array("h")
+    samples.frombytes(data[:len(data) - len(data) % 2])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not samples:
+        return False
+    mean = sum(samples) / len(samples)
+    centered = [sample - mean for sample in samples]
+    energy = sum(sample * sample for sample in centered)
+    if energy <= 0 or math.sqrt(energy / len(centered)) < AUDIO_MIN_RMS:
+        return False
+    coefficient = 2.0 * math.cos(2.0 * math.pi * AUDIO_TONE_HZ / rate)
+    previous = 0.0
+    previous2 = 0.0
+    for sample in centered:
+        current = sample + coefficient * previous - previous2
+        previous2 = previous
+        previous = current
+    power = (previous * previous + previous2 * previous2
+             - coefficient * previous * previous2)
+    return power / (len(centered) * energy) > AUDIO_TONE_RATIO
+
+
+def mark_presence(cam_index):
+    with _presence_lock:
+        _presence[cam_index] = datetime.now().strftime("%H:%M:%S")
+
+
+def presence_by_camera():
+    cameras = get_cameras()
+    with _presence_lock:
+        return {str(cam): _presence.get(cam) for cam in cameras}
+
+
+def audio_monitor(cam_index, stop_event):
+    last_signal = 0.0
+    missing_reported = False
+    try:
+        while not stop_event.is_set():
+            card = audio_card_for_camera(cam_index)
+            if card is None:
+                if not missing_reported:
+                    print("Micro caméra %d : carte ALSA USB introuvable" % cam_index,
+                          flush=True)
+                    missing_reported = True
+                stop_event.wait(SCAN_S)
+                continue
+            missing_reported = False
+            try:
+                result = subprocess.run(
+                    ["arecord", "-q", "-D", "plughw:%d" % card,
+                     "-t", "raw", "-f", "S16_LE", "-r", str(AUDIO_RATE),
+                     "-c", "1", "-d", "1"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=4,
+                    check=False
+                )
+                if result.returncode != 0:
+                    errors = result.stderr.decode("utf-8", errors="replace").strip()
+                    print("Micro caméra %d : %s" %
+                          (cam_index, errors or "arecord a échoué"), flush=True)
+                    stop_event.wait(5)
+                    continue
+                if tone_detected(result.stdout):
+                    now = time.monotonic()
+                    if now - last_signal >= PRESENCE_COOLDOWN_S:
+                        mark_presence(cam_index)
+                        last_signal = now
+            except (OSError, subprocess.SubprocessError) as error:
+                print("Micro caméra %d : %s" % (cam_index, error), flush=True)
+                stop_event.wait(5)
+                continue
+            stop_event.wait(0.2)
+    except Exception as error:
+        print("Micro caméra %d : erreur %s" % (cam_index, error), flush=True)
+    finally:
+        with _audio_threads_lock:
+            if _audio_threads.get(cam_index) is stop_event:
+                del _audio_threads[cam_index]
+
+
+def sync_audio_monitors():
+    current = set(get_cameras())
+    with _audio_threads_lock:
+        for cam_index in list(_audio_threads):
+            if cam_index not in current:
+                _audio_threads.pop(cam_index).set()
+        for cam_index in current:
+            if cam_index not in _audio_threads:
+                stop_event = threading.Event()
+                _audio_threads[cam_index] = stop_event
+                threading.Thread(
+                    target=audio_monitor,
+                    args=(cam_index, stop_event),
+                    daemon=True
+                ).start()
+
+
+def audio_watcher():
+    while True:
+        try:
+            sync_audio_monitors()
+        except Exception as error:
+            print("Watcher audio : erreur %s" % error, flush=True)
+        time.sleep(SCAN_S)
 
 
 def camera_watcher():
@@ -250,6 +399,7 @@ PAGE = """<!doctype html>
   .cam h2 { font-size:15px; margin:0 0 6px; color:#9cf; }
   .cam img { width:100%; border-radius:4px; display:block; background:#000; min-height:240px; }
   .cam .ts { font-size:15px; color:#777; margin-top:4px; }
+  .cam .presence { font-size:15px; color:#9cf; margin-top:4px; }
   button { background:#2b6cb0; color:#fff; border:0; border-radius:6px;
            padding:6px 14px; cursor:pointer; margin-right:8px; }
   button:hover { background:#2c5282; }
@@ -260,10 +410,10 @@ PAGE = """<!doctype html>
 <body>
 <h1>Saint-Germain-lès-Corbeil, surveillance des accès</h1>
 <div style="margin-bottom:12px;">
-  <button onclick="refreshAll(true)">Rafraîchir tout</button>
+  <button onclick="refreshAll(true)">Capture générale</button>
   <span id="status">Chargement...</span>&nbsp;&nbsp;
   <button class="danger" onclick="rebootMachine()">Redémarrage manuel</button>
-  <span style="font-size:15px;color:#8a8;">prochain redémarrage CPU __DATE__, à __HEURE__, dans <span id="reboot-countdown" data-seconds="__REBOOT_SECONDS__">__REBOOT_COUNTDOWN__</span></span>
+  <span style="font-size:15px;color:#8a8;">prochain redémarrage __DATE__, à __HEURE__, dans <span id="reboot-countdown" data-seconds="__REBOOT_SECONDS__">__REBOOT_COUNTDOWN__</span></span>
   <div id="health" style="font-size:14px;color:#888;margin-top:6px;">Santé du Pi : ...</div>
 </div>
 <div class="grid" id="grid"></div>
@@ -300,9 +450,25 @@ function buildGrid() {
         <h2>Caméra /dev/video${i}</h2>
         <img id="img${i}" alt="Caméra ${i}">
         <div class="ts" id="ts${i}"></div>
-        <button onclick="refreshOne(${i}, true)" style="margin-top:6px">Rafraîchir</button>
+        <div class="presence" id="presence${i}">dernière présence détectée: 00:00:00</div>
+        <button onclick="refreshOne(${i}, true)" style="margin-top:6px">Capture</button>
       </div>`);
   });
+  pollPresence();
+}
+
+function pollPresence() {
+  fetch('/presence')
+    .then(r => r.json())
+    .then(presence => {
+      CAMS.forEach(i => {
+        const el = document.getElementById('presence' + i);
+        if (el) {
+          el.textContent = 'dernière présence détectée: ' + (presence[i] || '00:00:00');
+        }
+      });
+    })
+    .catch(() => {});
 }
 
 function refreshOne(i, force) {
@@ -337,7 +503,7 @@ function refreshAll(force) {
 }
 
 function tick() {
-  statusEl.textContent = 'nouvelle capture dans ' + remaining + ' s';
+  statusEl.textContent = 'nouvelle capture dans ' + remaining + 's';
 }
 
 // Scrutation du parc côté serveur : reconstruit la grille si changement
@@ -360,17 +526,17 @@ setInterval(() => {
   if (remaining <= 0) refreshAll(false); else tick();
 }, 1000);
 
-// Santé du Pi : température, fréquence, tension, bridaire
+// Santé du Pi : température, fréquence, tension, bridage
 function pollHealth() {
   const THROTTLE_FLAGS = [
-    { mask: 0x1,     label: 'sous-tension en cours',                                    active: true },
-    { mask: 0x2,     label: 'fréquence ARM limitée en cours',                           active: true },
-    { mask: 0x4,     label: 'bridage CPU actif',                                        active: true },
-    { mask: 0x8,     label: 'limite température en cours',                              active: true },
-    { mask: 0x10000, label: 'au moins une sous-tension depuis le démarrage',            active: false },
-    { mask: 0x20000, label: 'fréquence limitée au moins une fois depuis le démarrage',  active: false },
-    { mask: 0x40000, label: 'au moins un bridage CPU depuis le démarrage',              active: false },
-    { mask: 0x80000, label: 'température > 80°C au moins une fois depuis le démarrage', active: false }
+    { mask: 0x1,     label: 'baisse de tension en cours',                                active: true },
+    { mask: 0x2,     label: 'fréquence limitée en cours',                                active: true },
+    { mask: 0x4,     label: 'bridage CPU actif',                                         active: true },
+    { mask: 0x8,     label: 'limite température en cours',                               active: true },
+    { mask: 0x10000, label: 'au moins une baisse de tension depuis le démarrage',        active: false },
+    { mask: 0x20000, label: 'depuis le démarrage, au moins une limitation de fréquence', active: false },
+    { mask: 0x40000, label: 'depuis le démarrage, au moins un bridage CPU',              active: false },
+    { mask: 0x80000, label: 'depuis le démarrage, au moins une température > 80°C',      active: false }
   ];
 
   fetch('/health')
@@ -428,6 +594,7 @@ function pollHealthOld() {
 setInterval(pollHealth, SCAN_S * 1000);
 pollHealth();
 
+setInterval(pollPresence, 1000);
 setInterval(pollCams, SCAN_S * 1000);
 
 fetch('/cams')
@@ -477,6 +644,9 @@ class Handler(BaseHTTPRequestHandler):
             # Liste courante du parc, pour la scrutation côté page
             body = ("[" + ", ".join(str(c) for c in get_cameras()) + "]").encode()
             self._send(200, body, "application/json")
+        elif url.path == "/presence":
+            body = json.dumps(presence_by_camera()).encode("utf-8")
+            self._send(200, body, "application/json")
         elif url.path == "/snap":
             qs = parse_qs(url.query)
             try:
@@ -494,7 +664,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, str(e).encode(), "text/plain")
         elif url.path == "/health":
             # Santé du Pi, affichée dans la barre de statut de la page
-            import json
             self._send(200, json.dumps(get_health()).encode(), "application/json")
         elif url.path == "/status":
             body = ",".join("cam%d:ok" % c for c in get_cameras())
@@ -526,6 +695,9 @@ if __name__ == "__main__":
     # le parc dès son premier cycle (10 s) ; le port répond immédiatement.
     watcher = threading.Thread(target=camera_watcher, daemon=True)
     watcher.start()
+
+    audio = threading.Thread(target=audio_watcher, daemon=True)
+    audio.start()
 
     # Démarre le scheduler de reboot automatique
     scheduler = threading.Thread(target=reboot_scheduler, daemon=True)
