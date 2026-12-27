@@ -41,7 +41,6 @@ AUDIO_CHUNK_S = 1
 AUDIO_TONE_HZ = 1000
 AUDIO_MIN_RMS = 100
 AUDIO_TONE_RATIO = 0.20
-PRESENCE_COOLDOWN_S = 5
 
 _lock = threading.Lock()
 _cache = {}              # index_cam -> (timestamp, jpeg_bytes)
@@ -50,6 +49,7 @@ _cams_lock = threading.Lock()
 CAMERAS = []             # parc connu, mis à jour par le watcher
 _presence = {}
 _tone_durations = {}
+_detection_counts = {}
 _presence_lock = threading.Lock()
 _audio_threads = {}
 _audio_threads_lock = threading.Lock()
@@ -171,8 +171,9 @@ def tone_detected(data, rate=AUDIO_RATE):
     return power / (len(centered) * energy) > AUDIO_TONE_RATIO
 
 
-def mark_presence(cam_index):
+def register_detection(cam_index):
     with _presence_lock:
+        _detection_counts[cam_index] = _detection_counts.get(cam_index, 0) + 1
         _presence[cam_index] = datetime.now().strftime("%H:%M:%S")
 
 
@@ -186,6 +187,7 @@ def presence_by_camera():
     with _presence_lock:
         return {
             str(cam): {
+                "count": _detection_counts.get(cam, 0),
                 "time": _presence.get(cam),
                 "duration": _tone_durations.get(cam, 0)
             }
@@ -194,7 +196,6 @@ def presence_by_camera():
 
 
 def audio_monitor(cam_index, stop_event):
-    last_signal = 0.0
     tone_duration = 0
     missing_reported = False
     try:
@@ -227,14 +228,9 @@ def audio_monitor(cam_index, stop_event):
                     continue
                 if tone_detected(result.stdout):
                     if tone_duration == 0:
-                        mark_presence(cam_index)
-                        last_signal = time.monotonic()
+                        register_detection(cam_index)
                     tone_duration += AUDIO_CHUNK_S
                     set_tone_duration(cam_index, tone_duration)
-                    now = time.monotonic()
-                    if now - last_signal >= PRESENCE_COOLDOWN_S:
-                        mark_presence(cam_index)
-                        last_signal = now
                 else:
                     tone_duration = 0
             except (OSError, subprocess.SubprocessError) as error:
@@ -473,7 +469,7 @@ function buildGrid() {
         <h2>Caméra /dev/video${i}</h2>
         <img id="img${i}" alt="Caméra ${i}">
         <div class="ts" id="ts${i}"></div>
-        <div class="presence" id="presence${i}">dernière présence détectée: 00:00:00, durée 0 s</div>
+        <div class="presence" id="presence${i}">0 détections depuis le démarrage; dernière détection à 00:00:00, durée 0 s</div>
         <button onclick="refreshOne(${i}, true)" style="margin-top:6px">Capture</button>
       </div>`);
   });
@@ -488,10 +484,11 @@ function pollPresence() {
         const el = document.getElementById('presence' + i);
         if (el) {
           const details = presence[i] || {};
+          const count = details.count || 0;
           const time = details.time || '00:00:00';
           const duration = details.duration || 0;
-          el.textContent = 'dernière présence détectée: ' + time +
-            ', durée ' + duration + ' s';
+          el.textContent = count + ' détections depuis le démarrage; dernière détection à ' +
+            time + ', durée ' + duration + ' s';
         }
       });
     })
@@ -628,6 +625,7 @@ fetch('/cams')
   .then(r => r.json())
   .then(cams => { CAMS = cams; buildGrid(); refreshAll(false); });
 </script>
+<span style="font-size:10px; font-style:italic; color:#FFFF00;">design conception Jean-François Pastor, codage tests Karl Mistral, janvier 2027</span>
 </body>
 </html>"""
 
