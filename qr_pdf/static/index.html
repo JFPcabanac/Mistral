@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lecteur de QR codes PDF</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Lecteur de QR codes PDF</h1>
+      <p>Positionnez un QR code sous le cadre, sans caméra.</p>
+    </div>
+    <label class="file-label">
+      Ouvrir un PDF
+      <input id="pdf-input" type="file" accept="application/pdf">
+    </label>
+  </header>
+  <main>
+    <section class="workspace" aria-label="Visualisation du PDF">
+      <div class="toolbar">
+        <span id="document-name">Aucun PDF chargé</span>
+        <span id="page-help">Glissez la page pour la déplacer</span>
+      </div>
+      <div id="viewer" class="viewer">
+        <div id="pdf-content" class="pdf-content"></div>
+        <div id="selection-frame" class="selection-frame">
+          <span>Zone de décodage</span>
+        </div>
+        <div id="empty-state" class="empty-state">
+          Sélectionnez un PDF pour commencer
+        </div>
+      </div>
+      <p class="help">Molette : défilement vertical · Ctrl+V : coller une image de la sélection</p>
+    </section>
+    <aside class="inspector" aria-label="Résultat du décodage">
+      <h2>Sélection</h2>
+      <div class="preview">
+        <img id="selection-preview" alt="Aperçu de la zone sélectionnée" hidden>
+        <span id="preview-placeholder">Aucune image capturée</span>
+      </div>
+      <button id="decode-button" type="button" disabled>Décoder la sélection</button>
+      <button id="copy-image-button" type="button" disabled>Copier l’image</button>
+      <h2>Texte décodé</h2>
+      <textarea id="decoded-text" readonly placeholder="Le texte du QR code apparaîtra ici"></textarea>
+      <button id="copy-text-button" type="button" disabled>Copier le texte</button>
+      <p id="status" role="status"></p>
+    </aside>
+  </main>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
